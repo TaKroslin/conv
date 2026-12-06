@@ -1,0 +1,13 @@
+# 构建产物
+.build/
+out/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# macOS
+.DS_Store
+._*
+
+# 本地临时
+*.log

@@ -1,0 +1,31 @@
+{
+  "fill" : {
+    "solid" : "srgb:0.008,0.024,0.086,1.0"
+  },
+  "groups" : [
+    {
+      "name" : "Artwork",
+      "lighting" : "individual",
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.25
+      },
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.55
+      },
+      "layers" : [
+        {
+          "name" : "Artwork",
+          "image-name" : "Artwork.png",
+          "glass" : true
+        }
+      ]
+    }
+  ],
+  "supported-platforms" : {
+    "circles" : [ "watchOS" ],
+    "squares" : "shared"
+  }
+}
