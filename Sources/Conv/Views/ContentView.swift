@@ -118,16 +118,28 @@ struct ContentView: View {
             if env["CONV_AUTORUN"] != nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                     if let name = env["CONV_AUTORUN_TARGET"],
-                       let target = Format.from(extension: name),
-                       model.targets.contains(target) {
-                        model.setTarget(target)
+                       let target = Format.from(extension: name) {
+                        model.draftTarget = target
+                        model.applyDraftTarget()
+                    }
+                    // 可选：逐文件覆盖格式 "path=ext,path=ext"
+                    if let perFile = env["CONV_AUTORUN_PERFILE"] {
+                        for pair in perFile.split(separator: ",") {
+                            let parts = pair.split(separator: "=")
+                            guard parts.count == 2, let fmt = Format.from(extension: String(parts[1])) else { continue }
+                            let url = URL(fileURLWithPath: String(parts[0]))
+                            if let item = model.items.first(where: { $0.source == url }) {
+                                model.setTarget(fmt, for: item.id)
+                            }
+                        }
                     }
                     model.startConversion()
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
                     let report: [String: Any] = [
-                        "target": model.target?.rawValue ?? "nil",
-                        "targets": model.targets.map { $0.rawValue },
+                        "draftTarget": model.draftTarget?.rawValue ?? "nil",
+                        "targets": model.availableTargets.map { $0.rawValue },
+                        "perItemTargets": model.items.map { [$0.source.lastPathComponent, $0.target?.rawValue ?? "nil"] },
                         "items": model.items.count,
                         "statuses": model.items.map { [$0.source.lastPathComponent, $0.status.label] },
                         "outputs": model.items.flatMap { $0.outputs.map { $0.path } },

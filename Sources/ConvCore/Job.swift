@@ -112,13 +112,21 @@ public struct JobItem: Identifiable, Sendable {
     public let sourceFormat: Format?
     public var status: JobStatus
     public var outputs: [URL]
+    /// 这个文件自己的目标格式（可以和其他文件不同）
+    public var target: Format?
 
-    public init(source: URL, status: JobStatus = .queued, outputs: [URL] = []) {
+    public init(
+        source: URL,
+        target: Format? = nil,
+        status: JobStatus = .queued,
+        outputs: [URL] = []
+    ) {
         self.id = UUID()
         self.source = source
         self.sourceFormat = Format.from(url: source)
         self.status = status
         self.outputs = outputs
+        self.target = target
     }
 }
 

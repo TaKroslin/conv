@@ -33,6 +33,30 @@ struct FileListView: View {
 
     @ViewBuilder
     private func contextMenu(for item: JobItem) -> some View {
+        Menu("目标格式") {
+            let options = model.targets(for: item)
+            if options.isEmpty {
+                Text("没有可用格式")
+            } else {
+                ForEach(options, id: \.self) { format in
+                    Button {
+                        if model.selection.contains(item.id) {
+                            model.setTarget(format, forSelection: model.selection)
+                        } else {
+                            model.setTarget(format, for: item.id)
+                        }
+                    } label: {
+                        if item.target == format {
+                            Label(format.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(format.displayName)
+                        }
+                    }
+                }
+            }
+        }
+        .disabled(model.isConverting)
+
         if let output = item.outputs.first {
             Button("在访达中显示") { model.reveal(output) }
             Button("打开输出文件") { model.open(output) }
@@ -56,12 +80,9 @@ struct JobRow: View {
     @EnvironmentObject private var model: AppModel
 
     private var detailLine: String {
-        var parts: [String] = []
-        parts.append(item.sourceFormat?.displayName ?? "未知格式")
-        if let target = model.target {
-            parts.append("→ \(target.displayName)")
-        }
-        return parts.joined(separator: "  ")
+        let source = item.sourceFormat?.displayName ?? "未知格式"
+        let target = item.target?.displayName ?? "未设格式"
+        return "\(source)  →  \(target)"
     }
 
     private var outputLine: String? {

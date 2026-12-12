@@ -20,7 +20,7 @@ public enum OutputMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// 队列的唯一状态源：文件状态、批次进度、选择、撤销、偏好都在这里。
+/// 队列的唯一状态源：每个文件有自己的目标格式，可多选后批量设置。
 @MainActor
 final class AppModel: ObservableObject {
 
@@ -31,8 +31,10 @@ final class AppModel: ObservableObject {
 
     // MARK: 目标与选项
 
-    @Published var targets: [Format] = []
-    @Published var target: Format?
+    /// 底部格式选择器的值（点「应用」后才写到文件上）
+    @Published var draftTarget: Format?
+    /// 这批文件所有可能的目标格式
+    @Published var availableTargets: [Format] = []
     @Published var options = ConversionOptions()
     @Published var outputMode: OutputMode = .sourceFolder {
         didSet { defaults.set(outputMode.rawValue, forKey: Keys.outputMode) }
@@ -74,7 +76,7 @@ final class AppModel: ObservableObject {
         restorePreferences()
     }
 
-    // MARK: - 偏好持久化
+    // MARK: - 偏好
 
     private func restorePreferences() {
         if let raw = defaults.string(forKey: Keys.outputMode),
@@ -105,25 +107,32 @@ final class AppModel: ObservableObject {
         defaults.set(options.ocrLanguages, forKey: Keys.ocr)
         defaults.set(options.maxEdge ?? 0, forKey: Keys.maxEdge)
         defaults.set(options.outputDirectory?.path ?? "", forKey: Keys.outputDirectory)
-        if let target { defaults.set(target.rawValue, forKey: Keys.target) }
+        if let draftTarget { defaults.set(draftTarget.rawValue, forKey: Keys.target) }
+    }
+
+    private var savedTarget: Format? {
+        guard let raw = defaults.string(forKey: Keys.target) else { return nil }
+        return Format(rawValue: raw)
     }
 
     // MARK: - 派生状态
 
+    /// 已经设了目标、且引擎支持的文件
+    var convertibleItems: [JobItem] {
+        items.filter { item in
+            guard let target = item.target else { return false }
+            return converter.canConvert(item.source, to: target)
+        }
+    }
+
     var canConvert: Bool {
-        guard target != nil, !items.isEmpty, !isConverting else { return false }
-        return supportedCount > 0
+        !isConverting && !convertibleItems.isEmpty
     }
 
-    var supportedCount: Int {
-        guard let target else { return 0 }
-        return items.filter { converter.canConvert($0.source, to: target) }.count
-    }
+    var supportedCount: Int { convertibleItems.count }
 
-    var skippedCount: Int {
-        guard target != nil else { return 0 }
-        return items.count - supportedCount
-    }
+    /// 未设置目标，或目标不被支持的
+    var skippedCount: Int { items.count - supportedCount }
 
     var completedCount: Int { items.filter { $0.status == .completed }.count }
 
@@ -144,12 +153,14 @@ final class AppModel: ObservableObject {
         if completedCount > 0 {
             return "\(completedCount) 个文件已完成"
         }
+        if skippedCount > 0, !items.isEmpty {
+            return "\(skippedCount) 个文件还没设格式或格式不支持"
+        }
         return ""
     }
 
     var selectionCount: Int { selection.count }
 
-    /// 当前选中（或用键盘/悬停唯一）的单项，供 Inspector 使用
     var inspectedItem: JobItem? {
         if let id = selection.first, let item = items.first(where: { $0.id == id }) {
             return item
@@ -172,10 +183,18 @@ final class AppModel: ObservableObject {
                 unsupported += 1
                 continue
             }
-            // 同一次拖放里的完全重复才去重；跨批次允许重复（用户可能想要不同参数的副本）
             if seenInThisDrop.contains(url.standardizedFileURL) { continue }
             seenInThisDrop.insert(url.standardizedFileURL)
-            added.append(JobItem(source: url))
+
+            // 新文件默认沿用上次用的格式；不支持就取这个文件自己第一个可用格式
+            var item = JobItem(source: url)
+            let perFile = converter.targets(forSingle: url)
+            if let saved = savedTarget, perFile.contains(saved) {
+                item.target = saved
+            } else {
+                item.target = perFile.first
+            }
+            added.append(item)
         }
 
         guard !added.isEmpty else {
@@ -218,8 +237,8 @@ final class AppModel: ObservableObject {
         pushUndo()
         items.removeAll()
         selection.removeAll()
-        targets = []
-        target = nil
+        availableTargets = []
+        draftTarget = nil
         lastError = nil
     }
 
@@ -244,62 +263,97 @@ final class AppModel: ObservableObject {
         refreshStatuses()
     }
 
-    // MARK: - 目标与状态
+    // MARK: - 目标格式
 
+    /// 这批文件所有可能的目标格式（并集）
     func refreshTargets() {
         let urls = items.map { $0.source }
-        let previous = target
-        targets = converter.targets(for: urls)
-        if let previous, targets.contains(previous) {
-            target = previous
-        } else if let saved = defaults.string(forKey: Keys.target),
-                  let savedFormat = Format(rawValue: saved),
-                  targets.contains(savedFormat),
-                  // 记住的目标要「对这批文件足够有用」才复用，否则退回最通用的那个
-                  supportRatio(for: savedFormat) >= 0.5 {
-            target = savedFormat
-        } else {
-            target = targets.first
+        availableTargets = converter.targets(for: urls)
+        if draftTarget == nil || !(draftTarget.map { availableTargets.contains($0) } ?? false) {
+            draftTarget = items.compactMap { $0.target }.first
+                ?? savedTarget.flatMap { availableTargets.contains($0) ? $0 : nil }
+                ?? availableTargets.first
         }
-        if let target { defaults.set(target.rawValue, forKey: Keys.target) }
     }
 
+    /// 每个文件自己的可用格式（右键/格式列用）
+    func targets(for item: JobItem) -> [Format] {
+        converter.targets(forSingle: item.source)
+    }
+
+    /// 把底部选择的格式写到「所选」或「全部」文件上
+    func applyDraftTarget() {
+        guard let draftTarget, !isConverting else { return }
+        let scope = selection.isEmpty ? Set(items.map { $0.id }) : selection
+        var applied = 0
+        for index in items.indices where scope.contains(items[index].id) {
+            items[index].target = draftTarget
+            items[index].outputs = []
+            items[index].status = converter.canConvert(items[index].source, to: draftTarget)
+                ? .queued : .unsupported
+            applied += 1
+        }
+        defaults.set(draftTarget.rawValue, forKey: Keys.target)
+        announce("已为 \(applied) 个文件设置 \(draftTarget.displayName)")
+    }
+
+    /// 单个文件设置格式（列表内联菜单/右键）
+    func setTarget(_ format: Format, for itemID: JobItem.ID) {
+        guard !isConverting, let index = items.firstIndex(where: { $0.id == itemID }) else { return }
+        items[index].target = format
+        items[index].outputs = []
+        items[index].status = converter.canConvert(items[index].source, to: format)
+            ? .queued : .unsupported
+        defaults.set(format.rawValue, forKey: Keys.target)
+        refreshTargets()
+    }
+
+    /// 右键菜单：把格式应用到当前多选
+    func setTarget(_ format: Format, forSelection ids: Set<JobItem.ID>) {
+        guard !isConverting else { return }
+        for index in items.indices where ids.contains(items[index].id) {
+            items[index].target = format
+            items[index].outputs = []
+            items[index].status = converter.canConvert(items[index].source, to: format)
+                ? .queued : .unsupported
+        }
+        defaults.set(format.rawValue, forKey: Keys.target)
+        refreshTargets()
+        announce("已为 \(ids.count) 个文件设置 \(format.displayName)")
+    }
+
+    var scopeDescription: String {
+        selection.isEmpty ? "全部文件" : "所选 \(selection.count) 个文件"
+    }
+
+    /// 按每个文件自己的 target 刷新状态
     func refreshStatuses() {
-        guard let target else { return }
         for index in items.indices {
             switch items[index].status {
             case .completed, .processing:
                 continue
             default:
+                guard let target = items[index].target else {
+                    items[index].status = .unsupported
+                    continue
+                }
                 items[index].status = converter.canConvert(items[index].source, to: target)
                     ? .queued : .unsupported
             }
         }
     }
 
-    private func supportRatio(for format: Format) -> Double {
-        guard !items.isEmpty else { return 0 }
-        let supported = items.filter { converter.canConvert($0.source, to: format) }.count
-        return Double(supported) / Double(items.count)
-    }
-
-    func setTarget(_ format: Format) {
-        target = format
-        defaults.set(format.rawValue, forKey: Keys.target)
-        refreshStatuses()
-    }
-
     // MARK: - 转换
 
     func startConversion() {
-        guard let target, !isConverting, !items.isEmpty else { return }
-        let supportedItems = items.filter { converter.canConvert($0.source, to: target) }
-        guard !supportedItems.isEmpty else {
-            lastError = "当前没有文件支持转成 \(target.displayName)"
+        guard !isConverting, !items.isEmpty else { return }
+
+        let convertible = convertibleItems
+        guard !convertible.isEmpty else {
+            lastError = "还没有可转换的文件：请为文件设置目标格式"
             return
         }
 
-        // 「每次询问」：一批只问一次
         if outputMode == .askEveryTime {
             let panel = NSOpenPanel()
             panel.canChooseDirectories = true
@@ -311,52 +365,69 @@ final class AppModel: ObservableObject {
             options.outputDirectory = directory
         }
 
+        // 状态复位
         for index in items.indices {
-            if case .completed = items[index].status { continue }
-            items[index].outputs = []
-            items[index].status = converter.canConvert(items[index].source, to: target)
-                ? .queued : .unsupported
+            switch items[index].status {
+            case .processing, .queued:
+                items[index].status = converter.canConvert(
+                    items[index].source,
+                    to: items[index].target ?? .pdf
+                ) ? .queued : .unsupported
+            default:
+                break
+            }
         }
 
         isConverting = true
         progressDone = 0
-        progressTotal = supportedItems.count
+        progressTotal = convertible.count
         lastError = nil
         persistPreferences()
 
-        let urls = supportedItems.map { $0.source }
+        // 按目标格式分组（每个文件用自己的格式）
+        var groups: [Format: [URL]] = [:]
+        for item in convertible {
+            guard let target = item.target else { continue }
+            groups[target, default: []].append(item.source)
+        }
         let opts = effectiveOptions()
 
         runTask = Task { [converter] in
-            await MainActor.run {
-                for index in self.items.indices where self.items[index].status == .queued {
-                    self.items[index].status = .processing
-                }
-            }
-            do {
-                let outcomes = try await converter.convert(
-                    urls: urls,
-                    to: target,
-                    options: opts,
-                    progress: { done, total in
-                        Task { @MainActor in
-                            self.progressDone = done
-                            self.progressTotal = total
-                        }
-                    },
-                    onFileDone: { outcome in
-                        Task { @MainActor in self.markCompleted(outcome) }
-                    }
-                )
-                await MainActor.run { self.finishSuccessfully(outcomes: outcomes) }
-            } catch is CancellationError {
-                await MainActor.run { self.finishCancelled() }
-            } catch {
+            var done = 0
+            for (target, urls) in groups {
+                if Task.isCancelled { break }
                 await MainActor.run {
-                    self.finishWithError((error as? LocalizedError)?.errorDescription
-                                         ?? error.localizedDescription)
+                    for index in self.items.indices
+                    where self.items[index].target == target && self.items[index].status != .completed {
+                        self.items[index].status = .processing
+                    }
+                }
+                do {
+                    let outcomes = try await converter.convert(
+                        urls: urls,
+                        to: target,
+                        options: opts,
+                        progress: { _, _ in },
+                        onFileDone: { outcome in
+                            Task { @MainActor in self.markCompleted(outcome) }
+                        }
+                    )
+                    await MainActor.run {
+                        done += outcomes.count
+                        self.progressDone = done
+                        self.completeRemaining(in: target, outcomes: outcomes)
+                    }
+                } catch is CancellationError {
+                    await MainActor.run { self.markCancelled() }
+                    return
+                } catch {
+                    await MainActor.run {
+                        self.failRemaining(in: target, message: (error as? LocalizedError)?.errorDescription
+                                            ?? error.localizedDescription)
+                    }
                 }
             }
+            await MainActor.run { self.finishBatch() }
         }
     }
 
@@ -365,7 +436,7 @@ final class AppModel: ObservableObject {
         switch outputMode {
         case .sourceFolder: opts.outputDirectory = nil
         case .fixedFolder: opts.outputDirectory = options.outputDirectory
-        case .askEveryTime: break // 已在上面写入本次选择
+        case .askEveryTime: break
         }
         return opts
     }
@@ -376,18 +447,25 @@ final class AppModel: ObservableObject {
         items[index].status = .completed
     }
 
-    private func finishSuccessfully(outcomes: [ConversionOutcome]) {
-        let sharedOutputs = outcomes.first?.outputs ?? []
-        for index in items.indices where items[index].status == .processing {
+    /// 合并类操作（多图 → 一个 PDF）只有第一条有输出，其余共享
+    private func completeRemaining(in target: Format, outcomes: [ConversionOutcome]) {
+        guard let shared = outcomes.first?.outputs else { return }
+        for index in items.indices
+        where items[index].target == target && items[index].status == .processing {
             items[index].status = .completed
-            if items[index].outputs.isEmpty { items[index].outputs = sharedOutputs }
+            if items[index].outputs.isEmpty { items[index].outputs = shared }
         }
-        isConverting = false
-        runTask = nil
-        announce("转换完成")
     }
 
-    private func finishCancelled() {
+    private func failRemaining(in target: Format, message: String) {
+        for index in items.indices
+        where items[index].target == target && items[index].status == .processing {
+            items[index].status = .failed(message)
+        }
+        lastError = message
+    }
+
+    private func markCancelled() {
         for index in items.indices where items[index].status == .processing {
             items[index].status = .cancelled
         }
@@ -396,13 +474,14 @@ final class AppModel: ObservableObject {
         announce("已取消，已完成的结果保留")
     }
 
-    private func finishWithError(_ message: String) {
+    private func finishBatch() {
+        guard isConverting else { return }
         for index in items.indices where items[index].status == .processing {
-            items[index].status = .failed(message)
+            items[index].status = .completed
         }
         isConverting = false
         runTask = nil
-        lastError = message
+        announce("转换完成")
     }
 
     func cancel() {
@@ -418,7 +497,7 @@ final class AppModel: ObservableObject {
         startConversion()
     }
 
-    // MARK: - 轻量提示（系统文字，不弹窗）
+    // MARK: - 轻量提示
 
     private var announceTask: Task<Void, Never>?
 
@@ -470,6 +549,30 @@ final class AppModel: ObservableObject {
         NSPasteboard.general.setString(url.path, forType: .string)
     }
 
+    private var mainWindow: NSWindow? {
+        NSApp.keyWindow ?? NSApp.windows.first {
+            $0.isVisible && $0.styleMask.contains(.titled)
+        }
+    }
+
+    var windowWidth: Double {
+        Double(mainWindow?.frame.width ?? 0)
+    }
+
+    /// 检查器展开不撑宽窗口
+    func toggleInspector() {
+        let window = mainWindow
+        let widthBefore = window?.frame.width
+        showingInspector.toggle()
+        guard let window, let widthBefore else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            guard abs(window.frame.width - widthBefore) > 1 else { return }
+            var frame = window.frame
+            frame.size.width = widthBefore
+            window.setFrame(frame, display: true, animate: true)
+        }
+    }
+
     func quickLookSelection() {
         let urls: [URL]
         if !selection.isEmpty {
@@ -482,30 +585,5 @@ final class AppModel: ObservableObject {
         }
         guard !urls.isEmpty else { return }
         QuickLook.present(urls: urls)
-    }
-
-    /// 检查器是「在现有窗口里滑出一列」，不是把窗口撑宽。
-    /// SwiftUI 打开 inspector 时可能因最小内容宽度把窗口拉宽，这里记录切换前后的宽度并还原。
-    private var mainWindow: NSWindow? {
-        NSApp.keyWindow ?? NSApp.windows.first {
-            $0.isVisible && $0.styleMask.contains(.titled)
-        }
-    }
-
-    var windowWidth: Double {
-        Double(mainWindow?.frame.width ?? 0)
-    }
-
-    func toggleInspector() {
-        let window = mainWindow
-        let widthBefore = window?.frame.width
-        showingInspector.toggle()
-        guard let window, let widthBefore else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            guard abs(window.frame.width - widthBefore) > 1 else { return }
-            var frame = window.frame
-            frame.size.width = widthBefore
-            window.setFrame(frame, display: true, animate: true)
-        }
     }
 }
